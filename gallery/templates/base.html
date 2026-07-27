@@ -15,7 +15,6 @@
 <body>
   <header>
     {% block header %}{% endblock %}
-    {% if auth_enabled and request.endpoint != 'auth.login' %}<a class="logout-link" href="{{ url_for('auth.logout') }}">Log out</a>{% endif %}
   </header>
 {% block body %}{% endblock %}
 {% block scripts %}{% endblock %}

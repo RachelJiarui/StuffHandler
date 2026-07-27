@@ -66,8 +66,3 @@ def login_submit():
         return redirect(next_url)
     return render_template("login.html", error="Wrong password.", next=next_url), 401
 
-
-@bp.get("/logout")
-def logout():
-    session.clear()
-    return redirect(url_for("auth.login"))

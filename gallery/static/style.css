@@ -962,13 +962,3 @@ header .save-status {
     color: #b3261e;
 }
 
-.logout-link {
-    margin-left: auto;
-    font-size: 13px;
-    color: #9a9a9a;
-    text-decoration: none;
-}
-
-.logout-link:hover {
-    color: #1c1c1c;
-}
