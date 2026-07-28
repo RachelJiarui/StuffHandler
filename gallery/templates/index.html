@@ -2,7 +2,10 @@
 
 {% block header %}
     <span class="title">{{ site_title }}</span>
-    <a class="header-link" href="/upload">＋ Add items</a>
+    <a class="header-action" href="/upload">＋ Add items</a>
+    <a class="header-action" href="/wants/new">＋ Add Wants</a>
+    <a class="header-link" href="/upload/queue">Queue</a>
+    <a class="header-link" href="/wants">Wants</a>
     {% if images %}{% include "_search_bar.html" %}{% endif %}
     <span class="count">{{ count_text }}</span>
 {% endblock %}

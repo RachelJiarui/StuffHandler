@@ -5,6 +5,9 @@
 {% block header %}
     <a class="title" href="/">← {{ site_title }}</a>
     <span class="count">Add items</span>
+    <a class="header-link" href="/upload/queue">Queue →</a>
+    <a class="header-action" href="/wants/new">＋ Add Wants</a>
+    <a class="header-link" href="/wants">Wants</a>
 {% endblock %}
 
 {% block body %}
@@ -32,47 +35,9 @@
 
       <button type="submit" class="btn-primary" id="upload-btn" disabled>Upload &amp; process</button>
       <p class="upload-errors" id="upload-errors" hidden></p>
+      <p class="upload-success" id="upload-success" hidden></p>
     </form>
-
-    <section class="queue-section">
-      <div class="queue-header">
-        <h2 class="section-title">Processing queue</h2>
-        <div class="queue-toolbar" id="queue-toolbar" hidden>
-          <span id="selected-count"></span>
-          <button type="button" class="btn-small" id="redo-selected">Redo</button>
-          <button type="button" class="btn-small btn-danger" id="delete-selected">Delete</button>
-          <button type="button" class="btn-small" id="clear-selection">Clear</button>
-        </div>
-      </div>
-      <div id="queue" data-processing="{{ processing }}">
-        {% include "_queue.html" %}
-      </div>
-    </section>
   </main>
-
-  <dialog id="redo-dialog" class="redo-dialog">
-    <form method="dialog" class="redo-form">
-      <h3 id="redo-title">Redo processing</h3>
-      <div class="field-block">
-        <span class="field-label">Start from</span>
-        <label class="checkbox"><input type="radio" name="redo-source" value="original" checked> Original photo</label>
-        <label class="checkbox"><input type="radio" name="redo-source" value="processed" id="redo-source-processed"> Current processed result</label>
-      </div>
-      <div class="field-block">
-        <span class="field-label">Steps</span>
-        <label class="checkbox"><input type="checkbox" id="redo-remove-bg" checked> Remove background</label>
-        <label class="checkbox"><input type="checkbox" id="redo-enhance" checked> Clean up with AI</label>
-      </div>
-      <label class="message-field" id="redo-message-field">
-        <span class="field-label">Helpful message for the AI (optional)</span>
-        <textarea id="redo-message" rows="2" maxlength="500"></textarea>
-      </label>
-      <div class="dialog-actions">
-        <button type="button" class="btn-small" id="redo-cancel">Cancel</button>
-        <button type="button" class="btn-primary" id="redo-run">Run</button>
-      </div>
-    </form>
-  </dialog>
 {% endblock %}
 
 {% block scripts %}

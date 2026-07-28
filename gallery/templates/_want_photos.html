@@ -1,0 +1,38 @@
+{# A want's photo cards: saved photos plus any in-flight/failed pipeline
+   job state, re-rendered by /wants/<id>/photos/status and every mutating
+   action (add photos, process, pin, revert, dismiss), whose HTML the
+   client swaps into #want-photos (want-detail.js). The toolbar above this
+   grid is static — only the cards themselves are part of this fragment. #}
+{% if not photos %}
+<p class="empty">No photos yet.</p>
+{% else %}
+<div class="queue-grid">
+  {%- for p in photos %}
+  <div class="ucard{% if p.status %} status-{{ p.status }}{% endif %}" data-id="{{ p.id }}">
+    {%- if p.status != 'processing' %}
+    <label class="ucard-select"><input type="checkbox" class="ucard-check" aria-label="Select photo"></label>
+    {%- endif %}
+    <div class="ucard-thumb">
+      <img src="/wants/{{ want_id }}/photo/{{ p.id }}" alt="" loading="lazy">
+    </div>
+    {%- if p.status %}
+    <div class="ucard-info">
+      {%- if p.status == 'processing' %}
+      <span class="ucard-status"><span class="spinner"></span> Processing…</span>
+      {%- elif p.status == 'failed' %}
+      <span class="ucard-status err" title="{{ p.error }}">⚠ Failed</span>
+      {%- endif %}
+    </div>
+    {%- endif %}
+    <div class="ucard-actions">
+      {%- if p.status == 'failed' %}
+      <button type="button" class="btn-small btn-danger dismiss-photo">Dismiss</button>
+      {%- elif p.status != 'processing' %}
+      <button type="button" class="btn-small pin-photo"{% if p.is_primary %} disabled{% endif %}>{% if p.is_primary %}★ Pinned{% else %}☆ Pin{% endif %}</button>
+      {%- if p.has_processed %}<button type="button" class="btn-small revert-photo">Use original</button>{% endif %}
+      {%- endif %}
+    </div>
+  </div>
+  {%- endfor %}
+</div>
+{% endif %}

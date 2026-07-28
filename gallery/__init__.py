@@ -77,12 +77,14 @@ def create_app(overrides: dict | None = None) -> Flask:
         db, uploads_coll, uploads_dir / "originals", uploads_dir / "processed",
         workers=app.config["UPLOAD_WORKERS"],
     )
+    app.extensions["gallery_wants"] = db.collection("wants")
 
-    from . import routes, uploads
+    from . import routes, uploads, wants
     from .notes import notes_to_html
 
     app.register_blueprint(routes.bp)
     app.register_blueprint(uploads.bp)
+    app.register_blueprint(wants.bp)
     app.jinja_env.filters["notes_html"] = notes_to_html
     app.jinja_env.globals["site_title"] = "Stuff Handler"
     app.jinja_env.globals["auth_enabled"] = False

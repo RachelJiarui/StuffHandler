@@ -114,7 +114,9 @@ def staged_docs() -> list[dict]:
     # created_at" — this collection is small (a personal upload queue),
     # so filter/sort in Python instead of fighting the query planner.
     docs = [_to_dict(snap) for snap in coll().stream()]
-    docs = [d for d in docs if d.get("status") != "finalized"]
+    # want_id-tagged docs are want-photo reprocessing jobs (see wants.py) —
+    # they belong to a want's own page, not the closet Add Items queue.
+    docs = [d for d in docs if d.get("status") != "finalized" and not d.get("want_id")]
     docs.sort(key=lambda d: d.get("created_at", ""), reverse=True)
     for d in docs:
         d["id"] = d["_id"]
@@ -142,9 +144,14 @@ def safe_stem(filename: str) -> str:
 
 @bp.get("")
 def page():
+    return render_template("upload.html")
+
+
+@bp.get("/queue")
+def queue():
     docs = staged_docs()
     return render_template(
-        "upload.html",
+        "queue.html",
         uploads=docs,
         processing=sum(1 for d in docs if d["status"] == "processing"),
     )
@@ -185,7 +192,7 @@ def upload():
 
     if request.headers.get("X-Requested-With") == "fetch":
         return jsonify({"created": created, "errors": errors, **queue_payload()})
-    return redirect(url_for("uploads.page"), code=303)
+    return redirect(url_for("uploads.queue"), code=303)
 
 
 @bp.get("/status")
@@ -326,7 +333,7 @@ def delete():
 def label(upload_id: str):
     doc = doc_or_404(upload_id)
     if doc["status"] != "done":
-        return redirect(url_for("uploads.page"), code=303)
+        return redirect(url_for("uploads.queue"), code=303)
     items = current_app.extensions["gallery_items"]
     return render_template(
         "label.html",
@@ -369,4 +376,4 @@ def label_save(upload_id: str):
         {"status": "finalized", "final_name": final.name, "updated_at": now_iso()},
         merge=True,
     )
-    return redirect(url_for("uploads.page"), code=303)
+    return redirect(url_for("uploads.queue"), code=303)

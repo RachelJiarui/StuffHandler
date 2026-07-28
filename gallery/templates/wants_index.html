@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+
+{% block title %}Wants — {{ site_title }}{% endblock %}
+
+{% block header %}
+    <a class="title" href="/">← {{ site_title }}</a>
+    <span class="count">Wants</span>
+    <a class="header-action" href="/upload">＋ Add items</a>
+    <a class="header-action" href="/wants/new">＋ Add Wants</a>
+    <a class="header-link" href="/upload/queue">Queue</a>
+{% endblock %}
+
+{% block body %}
+  <main id="results">
+    {%- if not wants %}
+    <p class="empty">Nothing tried on yet. <a href="/wants/new">Add one →</a></p>
+    {%- else %}
+    <div class="grid">
+      {%- for w in wants %}
+      <div class="item">
+        <a class="thumb" href="/wants/{{ w.id }}">
+          {%- if w.cover_photo %}
+          <img src="/wants/{{ w.id }}/photo/{{ w.cover_photo }}" alt="{{ w.name }}" loading="lazy">
+          {%- endif %}
+        </a>
+        <div class="caption">
+          <span class="name">{{ w.name }}</span>
+          {%- if w.price %}<span class="want-price">${{ "%.2f"|format(w.price) }}</span>{% endif %}
+        </div>
+      </div>
+      {%- endfor %}
+    </div>
+    {%- endif %}
+  </main>
+{% endblock %}

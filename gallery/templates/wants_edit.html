@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% from "_macros.html" import combobox %}
+
+{% block title %}{{ name }} — {{ site_title }}{% endblock %}
+
+{% block header %}
+    <a class="title" href="/wants">← Wants</a>
+    <span class="save-status"></span>
+{% endblock %}
+
+{% block body %}
+  <div class="edit-layout">
+    <div class="edit-image want-photos-column">
+      <div class="queue-header">
+        <h2 class="section-title">Photos</h2>
+        <div class="queue-toolbar" id="photo-toolbar" hidden>
+          <span id="photo-selected-count"></span>
+          <label class="checkbox"><input type="checkbox" id="process-remove-bg" checked> Remove background</label>
+          <label class="checkbox"><input type="checkbox" id="process-enhance" checked> Clean up with AI</label>
+          <div class="toolbar-actions">
+            <button type="button" class="btn-small btn-primary" id="process-run">Run</button>
+            <button type="button" class="btn-small" id="photo-clear-selection">Clear</button>
+          </div>
+        </div>
+      </div>
+      <div id="want-photos" data-want-id="{{ want_id }}" data-processing="{{ processing }}">
+        {{ photos_html|safe }}
+      </div>
+
+      <form id="add-photos-form" class="add-photos-form" method="post" action="/wants/{{ want_id }}/photos" enctype="multipart/form-data">
+        <label class="file-drop" id="file-drop">
+          <input type="file" name="photos" id="file-input" accept="image/*,.heic,.heif" multiple hidden>
+          <span class="file-drop-hint">＋ Add more photos<br><small>tap or drag them here</small></span>
+          <div class="file-previews" id="file-previews"></div>
+        </label>
+        {# Shown on mobile devices only: capture=environment opens the
+           camera directly, one shot at a time — see want-detail.js. #}
+        <button type="button" class="btn-small camera-btn" id="camera-btn" hidden>📷 Take a photo</button>
+        <input type="file" id="camera-input" accept="image/*" capture="environment" hidden>
+        <button type="submit" class="btn-primary" id="add-photos-btn" disabled>Add photos</button>
+        <p class="upload-errors" id="add-photos-errors" hidden></p>
+      </form>
+    </div>
+
+    <form class="edit-form" method="post" action="/wants/{{ want_id }}">
+      <label>
+        <span class="field-label">Name</span>
+        <textarea name="name" class="name-input" rows="1" placeholder="Name this item">{{ want.name }}</textarea>
+      </label>
+      {{ combobox("category", "Category", [want.category] if want.category else [],
+                  category_vocab, "Select a category", single=true) }}
+      {{ combobox("brand", "Brand", want.brand,
+                  brand_vocab, "Select a brand", single=true) }}
+      {{ combobox("colors_pattern", "Colors & Pattern", want.colors_pattern,
+                  colors_pattern_vocab, "Add a color or pattern", single=false) }}
+      {{ combobox("size", "Size", want.size,
+                  size_vocab, "Select a size", single=true) }}
+      <label>
+        <span class="field-label">Occasion</span>
+        <select name="occasion">
+          <option value="">—</option>
+          {%- for o in occasions %}
+          <option value="{{ o }}"{% if o == want.occasion %} selected{% endif %}>{{ o.replace('-', ' ')|capitalize }}</option>
+          {%- endfor %}
+        </select>
+      </label>
+      <label>
+        <span class="field-label">Price (USD)</span>
+        <input type="number" name="price" min="0.01" step="0.01" placeholder="0.00" value="{{ want.price if want.price is not none else '' }}">
+      </label>
+      <div class="notes-field">
+        <span class="field-label">Notes</span>
+        <div class="notes-editor" contenteditable="true" data-placeholder="Anything worth remembering…">{{ want.notes|notes_html }}</div>
+        <textarea name="notes" class="notes-raw" hidden>{{ want.notes }}</textarea>
+      </div>
+    </form>
+  </div>
+{% endblock %}
+
+{% block scripts %}
+  <script src="{{ url_for('static', filename='edit.js') }}" defer></script>
+  <script src="{{ url_for('static', filename='photo-picker.js') }}" defer></script>
+  <script src="{{ url_for('static', filename='want-detail.js') }}" defer></script>
+{% endblock %}

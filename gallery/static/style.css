@@ -2,6 +2,13 @@
     box-sizing: border-box;
 }
 
+/* Author rules that set `display` on an element (e.g. .btn-small, .queue-
+   toolbar) otherwise beat the browser's built-in `[hidden] { display: none }`
+   — the fix has to win the cascade explicitly, not just set the attribute. */
+[hidden] {
+    display: none !important;
+}
+
 body {
     margin: 0;
     font-family: "Chivo", sans-serif;
@@ -195,6 +202,40 @@ header .save-status {
     max-width: 100%;
     max-height: 100%;
     object-fit: contain;
+}
+
+/* Add-a-want page: file picker fills the image slot instead of a photo */
+.edit-image .file-drop {
+    width: 100%;
+    max-width: 480px;
+}
+
+.edit-image .camera-btn {
+    margin-top: 16px;
+}
+
+/* Want page: photo grid (select/pin/reprocess) + an add-more-photos form,
+   stacked in the image slot instead of a single photo */
+.want-photos-column {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+}
+
+.add-photos-form {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.add-photos-form .file-drop {
+    padding: 16px;
+}
+
+.want-price {
+    margin-left: auto;
+    color: #8a8a8a;
 }
 
 @media (max-width: 700px) {
@@ -575,6 +616,12 @@ header .save-status {
     border-color: #1c1c1c;
 }
 
+.btn-small:disabled {
+    opacity: 0.5;
+    cursor: default;
+    border-color: #cfcbc4;
+}
+
 .btn-danger:hover {
     border-color: #b3261e;
     color: #b3261e;
@@ -586,12 +633,31 @@ header .save-status {
     border-color: #1c1c1c;
 }
 
-/* Header link to the upload page */
+/* Header nav link (Queue, Wants — go look at something that already
+   exists): plain text, low visual weight. */
 .header-link {
     font-size: 13px;
     color: #1a4fd6;
     text-decoration: none;
     white-space: nowrap;
+}
+
+/* Header action (Add items, Add Wants — go create something): bordered
+   like a button (same recipe as .btn-small) so it reads as a distinct
+   action rather than another destination alongside the nav links. */
+.header-action {
+    font-size: 13px;
+    padding: 5px 10px;
+    background: #fff;
+    color: #1c1c1c;
+    border: 1px solid #cfcbc4;
+    text-decoration: none;
+    white-space: nowrap;
+    display: inline-block;
+}
+
+.header-action:hover {
+    border-color: #1c1c1c;
 }
 
 /* Upload page */
@@ -705,6 +771,16 @@ header .save-status {
     margin: 0;
 }
 
+.upload-success {
+    color: #1b7f3b;
+    font-size: 13px;
+    margin: 0;
+}
+
+.upload-success a {
+    color: inherit;
+}
+
 /* Processing queue */
 .queue-section {
     display: flex;
@@ -730,10 +806,26 @@ header .save-status {
 
 .queue-toolbar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 10px;
     font-size: 13px;
     color: #6b6b6b;
+}
+
+.queue-toolbar .checkbox {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+/* Pushes action buttons (Run/Clear, Redo/Delete/Clear) to the far right,
+   separating "what will happen" from "do it" at a glance. */
+.toolbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-left: auto;
 }
 
 .queue-grid {
