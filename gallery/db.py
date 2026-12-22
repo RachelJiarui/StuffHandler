@@ -5,12 +5,11 @@ argument rather than owning a client — the client's lifecycle belongs to
 __init__.py.
 
 Firestore has no distinct()/aggregation query worth using for a personal
-closet's worth of data (dozens to a few hundred docs), so the vocab
-helpers below just fetch the whole collection and compute in Python —
-simpler than replicating Mongo's distinct() and plenty fast at this scale.
+closet's worth of data (dozens to a few hundred docs), so callers read
+the whole collection once per request with load_items() and every helper
+below computes from that in Python — one round trip per page instead of
+one per vocab list (each full scan is also billed per document).
 """
-
-from pathlib import Path
 
 CATEGORIES = ["Jacket", "Hoodie"]
 OCCASIONS = ["casual", "formal", "athletic", "going-out"]
@@ -23,32 +22,47 @@ def _as_list(value) -> list:
     return value if isinstance(value, list) else [value]
 
 
-def distinct_values(items, field: str) -> list[str]:
+def load_items(items) -> dict[str, dict]:
+    """One read of the whole `items` collection: doc id -> raw doc."""
+    return {doc.id: doc.to_dict() for doc in items.stream()}
+
+
+def distinct_values(docs: list[dict], field: str) -> list[str]:
     values = {
         v.strip()
-        for doc in items.stream()
-        for v in _as_list(doc.to_dict().get(field))
+        for doc in docs
+        for v in _as_list(doc.get(field))
         if isinstance(v, str) and v.strip()
     }
     return sorted(values, key=str.lower)
 
 
-def colors_pattern_vocab(items) -> list[str]:
+def colors_pattern_vocab(docs: list[dict]) -> list[str]:
     """Union of the current field plus the two legacy fields it replaced."""
     return sorted(
-        set(distinct_values(items, "colors_pattern"))
-        | set(distinct_values(items, "colors"))
-        | set(distinct_values(items, "pattern")),
+        set(distinct_values(docs, "colors_pattern"))
+        | set(distinct_values(docs, "colors"))
+        | set(distinct_values(docs, "pattern")),
         key=str.lower,
     )
 
 
-def category_vocab(items) -> list[str]:
+def category_vocab(docs: list[dict]) -> list[str]:
     """Built-in categories plus any user-created ones already stored."""
     return sorted(
-        set(CATEGORIES) | set(distinct_values(items, "category")),
+        set(CATEGORIES) | set(distinct_values(docs, "category")),
         key=str.lower,
     )
+
+
+def form_vocab(docs: list[dict]) -> dict[str, list[str]]:
+    """The suggestion lists every item/want form renders, as template kwargs."""
+    return {
+        "category_vocab": category_vocab(docs),
+        "brand_vocab": distinct_values(docs, "brand"),
+        "colors_pattern_vocab": colors_pattern_vocab(docs),
+        "size_vocab": distinct_values(docs, "size"),
+    }
 
 
 def normalize_item(item: dict) -> dict:
@@ -100,15 +114,11 @@ def normalize_item(item: dict) -> dict:
 EMPTY_ITEM = normalize_item({})
 
 
-def fetch_items_map(images: list[Path], items) -> dict[str, dict]:
-    """One collection scan for every image's item doc, normalized. Images
-    with no doc simply have no key — use EMPTY_ITEM as the .get() fallback."""
-    names = {p.name for p in images}
-    return {
-        doc.id: normalize_item(doc.to_dict())
-        for doc in items.stream()
-        if doc.id in names
-    }
+def fetch_items_map(images, raw_items: dict[str, dict]) -> dict[str, dict]:
+    """Normalized item doc for every image that has one (raw_items from
+    load_items). Images with no doc simply have no key — use EMPTY_ITEM as
+    the .get() fallback."""
+    return {p.name: normalize_item(raw_items[p.name]) for p in images if p.name in raw_items}
 
 
 def upsert_item(items, name: str, fields: dict, created_at: str) -> None:

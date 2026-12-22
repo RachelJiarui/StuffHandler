@@ -99,6 +99,10 @@ window.PhotoPicker = (function () {
     return {
       getFiles: function () { return fileStore.slice(); },
       clear: function () { fileStore = []; syncFiles(); },
+      remove: function (file) {
+        fileStore = fileStore.filter(function (g) { return fileKey(g) !== fileKey(file); });
+        syncFiles();
+      },
     };
   }
 

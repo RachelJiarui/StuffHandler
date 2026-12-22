@@ -6,7 +6,7 @@ templates/ — this module only wires requests to those pieces.
 
 import json
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import PurePosixPath
 
 from flask import (
     Blueprint,
@@ -15,7 +15,6 @@ from flask import (
     redirect,
     render_template,
     request,
-    send_file,
     url_for,
 )
 
@@ -35,38 +34,40 @@ FACET_LABELS = {
 }
 
 
-def photos_dir() -> Path:
-    return current_app.config["PHOTOS_DIR"]
+def store():
+    return current_app.extensions["gallery_store"]
 
 
 def items_coll():
     return current_app.extensions["gallery_items"]
 
 
-def find_images(directory: Path) -> list[Path]:
-    # Scans fresh on every request, so adding/removing files is reflected
-    # on the next page load — no build step, no restart.
+def find_images() -> list[PurePosixPath]:
+    """The closet library: every image under photos/ in the store, as
+    paths (only .name/.stem are used). Listed fresh per request (the
+    bucket store caches it for a few seconds), so adding/removing files is
+    reflected on the next page load — no build step, no restart."""
     return sorted(
-        p for p in directory.iterdir()
-        if p.is_file() and p.suffix.lower() in SUPPORTED
+        p for p in (PurePosixPath(k) for k in store().list("photos/"))
+        if p.suffix.lower() in SUPPORTED
     )
 
 
-def image_or_404(name: str) -> Path:
+def image_or_404(name: str) -> PurePosixPath:
     if "/" in name or "\\" in name:
         abort(400)
-    candidate = photos_dir() / name
-    if candidate not in find_images(photos_dir()):
-        abort(404)
-    return candidate
+    for p in find_images():
+        if p.name == name:
+            return p
+    abort(404)
 
 
 @bp.get("/")
 def index():
     query, filters = search.parse_search_params(request.args.to_dict(flat=False))
-    images = find_images(photos_dir())
-    coll = items_coll()
-    items_map = db.fetch_items_map(images, coll)
+    images = find_images()
+    raw_items = db.load_items(items_coll())
+    items_map = db.fetch_items_map(images, raw_items)
     matched = search.search_and_filter(images, items_map, query, filters, db.EMPTY_ITEM)
     count_text = search.build_count_text(len(matched), len(images))
 
@@ -84,18 +85,19 @@ def index():
 
     facet_vocab = {}
     if images:
+        docs = list(raw_items.values())
         facet_vocab = {
-            "category": db.category_vocab(coll),
-            "brand": db.distinct_values(coll, "brand"),
-            "colors_pattern": db.colors_pattern_vocab(coll),
-            "size": db.distinct_values(coll, "size"),
+            "category": db.category_vocab(docs),
+            "brand": db.distinct_values(docs, "brand"),
+            "colors_pattern": db.colors_pattern_vocab(docs),
+            "size": db.distinct_values(docs, "size"),
             "occasion": db.OCCASIONS,
             "condition": db.CONDITIONS,
         }
 
     return render_template(
         "index.html",
-        directory=photos_dir(),
+        directory="the photo library",
         images=images,
         items_map=items_map,
         matched=matched,
@@ -122,12 +124,11 @@ def format_created(created_raw: str | None) -> str:
 @bp.get("/edit/<name>")
 def edit(name: str):
     candidate = image_or_404(name)
-    coll = items_coll()
-    snap = coll.document(candidate.name).get()
-    item = db.normalize_item(snap.to_dict() if snap.exists else {})
+    raw_items = db.load_items(items_coll())
+    item = db.normalize_item(raw_items.get(candidate.name, {}))
 
-    images = find_images(photos_dir())
-    items_map = db.fetch_items_map(images, coll)
+    images = find_images()
+    items_map = db.fetch_items_map(images, raw_items)
     mentions = [
         {"file": p.name, "name": items_map.get(p.name, db.EMPTY_ITEM)["name"] or p.stem}
         for p in images if p.name != candidate.name
@@ -139,10 +140,7 @@ def edit(name: str):
         stem=candidate.stem,
         item=item,
         name=item["name"] or candidate.stem,
-        category_vocab=db.category_vocab(coll),
-        brand_vocab=db.distinct_values(coll, "brand"),
-        colors_pattern_vocab=db.colors_pattern_vocab(coll),
-        size_vocab=db.distinct_values(coll, "size"),
+        **db.form_vocab(list(raw_items.values())),
         occasions=db.OCCASIONS,
         conditions=db.CONDITIONS,
         # Defaulting condition to "good" is a form-UX default, not stored data.
@@ -202,8 +200,11 @@ def edit_save(name: str):
 @bp.get("/photos/<name>")
 def photo(name: str):
     candidate = image_or_404(name)
-    response = send_file(candidate)
-    response.headers["Cache-Control"] = "no-cache"
+    # Library photos never change under the same name, so the browser may
+    # cache the redirect to the bucket for an hour.
+    response = store().response(f"photos/{candidate.name}", cache_seconds=3600)
+    if response is None:
+        abort(404)
     return response
 
 

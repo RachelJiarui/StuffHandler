@@ -142,32 +142,47 @@
         addBtn.disabled = true;
         addBtn.textContent = "Adding…";
 
-        var body = new FormData();
-        files.forEach(function (f) { body.append("photos", f, f.name); });
-
-        fetch(addForm.action, {
-          method: "POST",
-          body: body,
-          headers: { "X-Requested-With": "fetch" },
-        })
-          .then(function (r) { return r.json().then(function (data) { return { ok: r.ok, data: data }; }); })
-          .then(function (result) {
-            if (!result.ok) {
-              addErrsEl.textContent = result.data.error || "Couldn't add photos — try again.";
-              addErrsEl.hidden = false;
-              addBtn.disabled = false;
-              addBtn.textContent = "Add photos";
-              return;
-            }
-            picker.clear();
-            applyPhotos(result.data);
+        // One photo per request (Cloud Run caps a request at 32MB); the
+        // grid refreshes after each one lands.
+        var done = 0;
+        function fail(message) {
+          addErrsEl.textContent = message + (done ? " (" + done + " added)" : "");
+          addErrsEl.hidden = false;
+          addBtn.disabled = false;
+          addBtn.textContent = "Add photos";
+        }
+        function addNext(i) {
+          if (i >= files.length) return; // picker is empty by now
+          // (picker.remove's onChange re-enables the button — keep it off
+          // until the whole batch is through)
+          addBtn.disabled = true;
+          addBtn.textContent = "Adding " + (i + 1) + " of " + files.length + "…";
+          var body = new FormData();
+          body.append("photos", files[i], files[i].name);
+          fetch(addForm.action, {
+            method: "POST",
+            body: body,
+            headers: { "X-Requested-With": "fetch" },
           })
-          .catch(function () {
-            addErrsEl.textContent = "Couldn't add photos — check the server and try again.";
-            addErrsEl.hidden = false;
-            addBtn.disabled = false;
-            addBtn.textContent = "Add photos";
-          });
+            .then(function (r) {
+              if (r.status === 413) return { ok: false, data: { error: files[i].name + " is too large to upload." } };
+              return r.json().then(function (data) { return { ok: r.ok, data: data }; });
+            })
+            .then(function (result) {
+              if (!result.ok) {
+                fail(result.data.error || "Couldn't add photos — try again.");
+                return;
+              }
+              done++;
+              picker.remove(files[i]); // so a retry after a failure skips it
+              applyPhotos(result.data);
+              addNext(i + 1);
+            })
+            .catch(function () {
+              fail("Couldn't add photos — check the server and try again.");
+            });
+        }
+        addNext(0);
       });
     }
   });

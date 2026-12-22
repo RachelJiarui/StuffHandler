@@ -4,20 +4,21 @@ photos are saved and labeled in one step, and one want can hold several
 photos — but any saved photo can optionally be run through the same
 background-removal/AI clean-up pipeline as the closet Add Items flow.
 
-That reprocessing reuses the app's single shared UploadProcessor/`uploads`
-collection rather than standing up a second one: the rembg model alone
-pushes the VM close to its RAM ceiling (see DEPLOY.md), so a second
-in-memory session per feature isn't an option. A "process this want
+That reprocessing reuses the app's single shared job runner/`uploads`
+collection rather than standing up a second one: a "process this want
 photo" job is a completely ordinary `uploads` doc (tagged with
 want_id/want_photo_id so this module can find it again and the closet
 Queue page can filter it out) — once it finishes, the result is copied
 into the want's own photo storage and the temporary doc is cleaned up.
+
+A want's photos live in the store under wants/<want_id>/ (see
+storage.py). The want doc records which photos exist (`photos`), each
+original's file extension (`orig_ext`) and which have a processed version
+(`processed_photos`), so pages never have to probe or list storage.
 """
 
 import re
-import shutil
 import uuid
-from pathlib import Path
 
 from flask import (
     Blueprint,
@@ -27,23 +28,15 @@ from flask import (
     redirect,
     render_template,
     request,
-    send_file,
     url_for,
 )
-from PIL import Image, ImageOps
+from google.cloud import firestore
+from google.cloud.firestore_v1.base_query import FieldFilter
 
 from . import db
-from .processing import now_iso
+from .processing import expire_stale, now_iso
 from .routes import parse_item_fields
-from .uploads import MAX_MESSAGE_LEN, originals_dir, processed_dir
-
-try:
-    # iPhone photos default to HEIC; registering the opener makes
-    # PIL.Image.open handle them like any other format.
-    from pillow_heif import register_heif_opener
-    register_heif_opener()
-except ImportError:
-    pass
+from .uploads import MAX_MESSAGE_LEN, normalize_image, store
 
 bp = Blueprint("wants", __name__, url_prefix="/wants")
 
@@ -66,12 +59,8 @@ def processor():
     return current_app.extensions["gallery_processor"]
 
 
-def wants_dir() -> Path:
-    return current_app.config["UPLOADS_DIR"] / "wants"
-
-
-def want_dir(want_id: str) -> Path:
-    return wants_dir() / want_id
+def firestore_client():
+    return current_app.extensions["gallery_firestore"]
 
 
 def _to_dict(snap) -> dict:
@@ -89,16 +78,31 @@ def doc_or_404(want_id: str) -> dict:
     return _to_dict(snap)
 
 
-def save_photo(file_storage, dest_dir: Path, photo_id: str) -> None:
+def processed_key(want_id: str, photo_id: str) -> str:
+    return f"wants/{want_id}/{photo_id}.processed.png"
+
+
+def orig_key(want_id: str, photo_id: str, doc: dict) -> str | None:
+    ext = (doc.get("orig_ext") or {}).get(photo_id)
+    if ext:
+        return f"wants/{want_id}/{photo_id}.orig.{ext}"
+    # Photos saved before orig_ext was recorded: probe the two formats
+    # save_photo can produce.
+    for ext in ("jpg", "png"):
+        key = f"wants/{want_id}/{photo_id}.orig.{ext}"
+        if store().exists(key):
+            return key
+    return None
+
+
+def save_photo(file_storage, want_id: str, photo_id: str) -> str:
     """Same normalization as the closet upload pipeline (EXIF orientation,
     HEIC conversion), named by a random id rather than upload order so
-    photos can be added over multiple visits without colliding."""
-    img = Image.open(file_storage.stream)
-    img = ImageOps.exif_transpose(img)
-    if "A" in img.getbands():
-        img.save(dest_dir / f"{photo_id}.orig.png", "PNG")
-    else:
-        img.convert("RGB").save(dest_dir / f"{photo_id}.orig.jpg", "JPEG", quality=92)
+    photos can be added over multiple visits without colliding. Returns
+    the stored extension."""
+    data, ext = normalize_image(file_storage)
+    store().write(f"wants/{want_id}/{photo_id}.orig.{ext}", data)
+    return ext
 
 
 def parse_price(raw: str) -> float | None:
@@ -129,59 +133,66 @@ def normalize_want(doc: dict) -> dict:
     return want
 
 
+def save_files(files, want_id: str) -> tuple[list[str], dict[str, str]]:
+    """Store each readable upload; skip unreadable ones. Returns the new
+    photo ids (in order) and their extensions."""
+    ids, exts = [], {}
+    for f in files:
+        pid = uuid.uuid4().hex
+        try:
+            exts[pid] = save_photo(f, want_id, pid)
+        except Exception:
+            continue  # unreadable file — skip it, keep the rest
+        ids.append(pid)
+    return ids, exts
+
+
 # ---------------------------------------------------------------------------
 # Photo reprocessing: bridges a want's own photo storage to the shared
-# `uploads` collection/UploadProcessor for the duration of one pipeline run.
+# `uploads` collection/job runner for the duration of one pipeline run.
 # ---------------------------------------------------------------------------
 
-def active_jobs(want_id: str) -> dict[str, dict]:
-    """want_photo_id -> job doc, for any not-yet-absorbed pipeline run
-    tagged with this want. Full-collection scan, same tradeoff staged_docs()
-    in uploads.py makes — this is a personal-scale collection."""
-    out = {}
-    for snap in uploads_coll().stream():
-        doc = snap.to_dict()
-        if doc.get("want_id") != want_id:
+def dismiss_job(job: dict) -> None:
+    store().delete(f"uploads/originals/{job['original_file']}")
+    store().delete(f"uploads/processed/{job['_id']}.png")
+    uploads_coll().document(job["_id"]).delete()
+
+
+def want_jobs(want_id: str) -> dict[str, dict]:
+    """want_photo_id -> job doc for this want's pipeline runs, after
+    absorbing any that completed: their result is copied into the want's
+    own photo storage and the temporary uploads doc is cleaned up — the
+    shared collection is swap space for the pipeline's async plumbing,
+    not a place results live long-term. Failed jobs are left in place
+    (surfaced in the photo grid with a Dismiss action) so the error isn't
+    lost the moment it happens."""
+    query = uploads_coll().where(filter=FieldFilter("want_id", "==", want_id))
+    docs = [_to_dict(snap) for snap in query.stream()]
+    expire_stale(firestore_client(), uploads_coll(), docs)
+
+    jobs, absorbed = {}, []
+    for job in docs:
+        if job.get("status") != "done":
+            jobs[job["want_photo_id"]] = job
             continue
-        doc["_id"] = snap.id
-        out[doc["want_photo_id"]] = doc
-    return out
-
-
-def dismiss_job(job_id: str) -> None:
-    snap = uploads_coll().document(job_id).get()
-    if snap.exists:
-        doc = snap.to_dict()
-        (originals_dir() / doc["original_file"]).unlink(missing_ok=True)
-        (processed_dir() / f"{job_id}.png").unlink(missing_ok=True)
-    uploads_coll().document(job_id).delete()
-
-
-def absorb_finished(want_id: str) -> None:
-    """Copy any completed job's result into the want's own photo storage
-    and clean up the temporary uploads doc — the shared collection is
-    swap space for the pipeline's async plumbing, not a place results
-    live long-term. Failed jobs are left in place (surfaced in the photo
-    grid with a Dismiss action) so the error isn't lost the moment it
-    happens."""
-    dest = want_dir(want_id)
-    for snap in uploads_coll().stream():
-        doc = snap.to_dict()
-        if doc.get("want_id") != want_id or doc.get("status") != "done":
-            continue
-        src = processed_dir() / f"{snap.id}.png"
-        if src.exists():
-            shutil.copyfile(src, dest / f"{doc['want_photo_id']}.processed.png")
-        (originals_dir() / doc["original_file"]).unlink(missing_ok=True)
-        src.unlink(missing_ok=True)
-        snap.reference.delete()
+        pid = job["want_photo_id"]
+        src = f"uploads/processed/{job['_id']}.png"
+        if job.get("has_processed") or store().exists(src):
+            store().copy(src, processed_key(want_id, pid))
+            absorbed.append(pid)
+        dismiss_job(job)
+    if absorbed:
+        coll().document(want_id).update({
+            "processed_photos": firestore.ArrayUnion(absorbed),
+            "updated_at": now_iso(),
+        })
+    return jobs
 
 
 def want_photos_payload(want_id: str) -> dict:
-    absorb_finished(want_id)
+    jobs = want_jobs(want_id)
     doc = doc_or_404(want_id)
-    jobs = active_jobs(want_id)
-    d = want_dir(want_id)
+    processed = set(doc.get("processed_photos") or [])
     primary = doc.get("primary_photo")
 
     photos = []
@@ -189,7 +200,7 @@ def want_photos_payload(want_id: str) -> dict:
         job = jobs.get(pid)
         photos.append({
             "id": pid,
-            "has_processed": (d / f"{pid}.processed.png").exists(),
+            "has_processed": pid in processed,
             "is_primary": pid == primary,
             "status": (job or {}).get("status"),
             "error": (job or {}).get("error"),
@@ -219,19 +230,19 @@ def index():
 
 @bp.get("/new")
 def new():
-    items = items_coll()
+    raw_items = db.load_items(items_coll())
     return render_template(
         "wants_new.html",
-        category_vocab=db.category_vocab(items),
-        brand_vocab=db.distinct_values(items, "brand"),
-        colors_pattern_vocab=db.colors_pattern_vocab(items),
-        size_vocab=db.distinct_values(items, "size"),
+        **db.form_vocab(list(raw_items.values())),
         occasions=db.OCCASIONS,
     )
 
 
 @bp.post("/new")
 def create():
+    # wants-new.js sends the fields with the first photo only, then adds
+    # the rest one per request via add_photos (Cloud Run's 32MB request
+    # cap); a no-JS form post still sends every photo here at once.
     files = [f for f in request.files.getlist("photos") if f and f.filename]
     fields = parse_want_fields(request.form)
     is_fetch = request.headers.get("X-Requested-With") == "fetch"
@@ -243,20 +254,9 @@ def create():
         abort(400, error)
 
     want_id = uuid.uuid4().hex
-    dest = want_dir(want_id)
-    dest.mkdir(parents=True, exist_ok=True)
-
-    photos = []
-    for f in files:
-        pid = uuid.uuid4().hex
-        try:
-            save_photo(f, dest, pid)
-        except Exception:
-            continue  # unreadable file — skip it, keep the rest
-        photos.append(pid)
+    photos, exts = save_files(files, want_id)
 
     if not photos:
-        dest.rmdir()
         error = "Couldn't read any of the selected photos."
         if is_fetch:
             return jsonify({"error": error}), 400
@@ -266,22 +266,24 @@ def create():
     coll().document(want_id).set({
         **fields,
         "photos": photos,
+        "orig_ext": exts,
+        "processed_photos": [],
         "primary_photo": photos[0],
         "created_at": now,
         "updated_at": now,
     })
 
     if is_fetch:
-        return jsonify({"redirect": url_for("wants.index")})
+        return jsonify({"want_id": want_id, "url": url_for("wants.view", want_id=want_id)})
     return redirect(url_for("wants.index"), code=303)
 
 
 @bp.get("/<want_id>")
 def view(want_id: str):
+    payload = want_photos_payload(want_id)
     doc = doc_or_404(want_id)
     want = normalize_want(doc)
-    items = items_coll()
-    payload = want_photos_payload(want_id)
+    raw_items = db.load_items(items_coll())
     return render_template(
         "wants_edit.html",
         want_id=want_id,
@@ -289,10 +291,7 @@ def view(want_id: str):
         name=want["name"] or "Untitled want",
         photos_html=payload["photos_html"],
         processing=payload["processing"],
-        category_vocab=db.category_vocab(items),
-        brand_vocab=db.distinct_values(items, "brand"),
-        colors_pattern_vocab=db.colors_pattern_vocab(items),
-        size_vocab=db.distinct_values(items, "size"),
+        **db.form_vocab(list(raw_items.values())),
         occasions=db.OCCASIONS,
     )
 
@@ -309,19 +308,17 @@ def save(want_id: str):
 
 @bp.get("/<want_id>/photo/<photo_id>")
 def photo(want_id: str, photo_id: str):
-    doc_or_404(want_id)
+    doc = doc_or_404(want_id)
     if not ID_RE.fullmatch(photo_id):
         abort(400)
-    d = want_dir(want_id)
-    processed = d / f"{photo_id}.processed.png"
-    if request.args.get("v") != "original" and processed.exists():
-        path = processed
+    key = None
+    if request.args.get("v") != "original" and photo_id in (doc.get("processed_photos") or []):
+        key = processed_key(want_id, photo_id)
     else:
-        path = next(d.glob(f"{photo_id}.orig.*"), None)
-        if not path:
-            abort(404)
-    response = send_file(path)
-    response.headers["Cache-Control"] = "no-cache"
+        key = orig_key(want_id, photo_id, doc)
+    response = store().response(key) if key else None
+    if response is None:
+        abort(404)
     return response
 
 
@@ -337,17 +334,7 @@ def add_photos(want_id: str):
             return jsonify({"error": error}), 400
         abort(400, error)
 
-    dest = want_dir(want_id)
-    dest.mkdir(parents=True, exist_ok=True)
-
-    new_ids = []
-    for f in files:
-        pid = uuid.uuid4().hex
-        try:
-            save_photo(f, dest, pid)
-        except Exception:
-            continue
-        new_ids.append(pid)
+    new_ids, exts = save_files(files, want_id)
 
     if not new_ids:
         error = "Couldn't read any of the selected photos."
@@ -355,11 +342,16 @@ def add_photos(want_id: str):
             return jsonify({"error": error}), 400
         abort(400, error)
 
-    photos = list(doc.get("photos") or []) + new_ids
-    update = {"photos": photos, "updated_at": now_iso()}
+    # ArrayUnion + per-photo field paths rather than rewriting the lists:
+    # photos for one want can arrive in overlapping requests.
+    update = {
+        "photos": firestore.ArrayUnion(new_ids),
+        "updated_at": now_iso(),
+        **{f"orig_ext.{pid}": ext for pid, ext in exts.items()},
+    }
     if not doc.get("primary_photo"):
-        update["primary_photo"] = photos[0]
-    coll().document(want_id).set(update, merge=True)
+        update["primary_photo"] = new_ids[0]
+    coll().document(want_id).update(update)
 
     if is_fetch:
         return jsonify(want_photos_payload(want_id))
@@ -377,26 +369,27 @@ def process(want_id: str):
     message = str(data.get("message") or "").strip()[:MAX_MESSAGE_LEN] if enhance else ""
 
     if photo_ids and (remove_bg or enhance):
-        jobs = active_jobs(want_id)
-        d = want_dir(want_id)
-        orig_dir = originals_dir()
-        orig_dir.mkdir(parents=True, exist_ok=True)
+        jobs = want_jobs(want_id)
+        doc = doc_or_404(want_id)  # re-read: want_jobs may have absorbed results
+        processed = set(doc.get("processed_photos") or [])
 
         for photo_id in photo_ids:
             existing = jobs.get(photo_id)
             if existing and existing.get("status") == "processing":
                 continue  # already running
             if existing:
-                dismiss_job(existing["_id"])  # stale failed job — clear before restarting
+                dismiss_job(existing)  # stale failed job — clear before restarting
 
-            processed = d / f"{photo_id}.processed.png"
-            src = processed if processed.exists() else next(d.glob(f"{photo_id}.orig.*"), None)
+            if photo_id in processed:
+                src = processed_key(want_id, photo_id)
+            else:
+                src = orig_key(want_id, photo_id, doc)
             if src is None:
                 continue
 
             fresh_id = uuid.uuid4().hex
-            dest_name = f"{fresh_id}{src.suffix}"
-            shutil.copyfile(src, orig_dir / dest_name)
+            dest_name = f"{fresh_id}.{src.rsplit('.', 1)[-1]}"
+            store().copy(src, f"uploads/originals/{dest_name}")
 
             now = now_iso()
             uploads_coll().document(fresh_id).set({
@@ -434,16 +427,20 @@ def revert(want_id: str, photo_id: str):
     doc_or_404(want_id)
     if not ID_RE.fullmatch(photo_id):
         abort(400)
-    (want_dir(want_id) / f"{photo_id}.processed.png").unlink(missing_ok=True)
+    store().delete(processed_key(want_id, photo_id))
+    coll().document(want_id).update({
+        "processed_photos": firestore.ArrayRemove([photo_id]),
+        "updated_at": now_iso(),
+    })
     return jsonify(want_photos_payload(want_id))
 
 
 @bp.post("/<want_id>/photo/<photo_id>/dismiss")
 def dismiss(want_id: str, photo_id: str):
     doc_or_404(want_id)
-    job = active_jobs(want_id).get(photo_id)
+    job = want_jobs(want_id).get(photo_id)
     if job and job.get("status") != "processing":
-        dismiss_job(job["_id"])
+        dismiss_job(job)
     return jsonify(want_photos_payload(want_id))
 
 

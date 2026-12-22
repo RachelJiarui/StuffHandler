@@ -8,11 +8,18 @@ Configuration comes from environment variables (a .env file at the repo
 root is loaded automatically):
 
     PHOTOS_DIR    folder of images to display     (default: <repo>/done_output)
+    UPLOADS_DIR   upload staging folder            (default: <repo>/uploads)
     GCP_PROJECT   GCP project holding Firestore    (default: ADC's default project)
+    GCS_BUCKET    store photos in this Cloud Storage bucket instead of the
+                  two folders above (production)
+    TASKS_QUEUE   full Cloud Tasks queue path; with WORKER_URL and
+                  TASKS_SA_EMAIL, processing jobs go to the worker service
+                  instead of in-process threads (production)
 
-Data lives in Firestore (collections `items`, `uploads`), authenticated via
-Application Default Credentials — `gcloud auth application-default login`
-locally, or the VM's attached service account when deployed.
+Data lives in Firestore (collections `items`, `uploads`, `wants`),
+authenticated via Application Default Credentials — `gcloud auth
+application-default login` locally, or the Cloud Run service account when
+deployed. See DEPLOY.md for the production setup.
 """
 
 import os
@@ -35,6 +42,10 @@ def create_app(overrides: dict | None = None) -> Flask:
         UPLOADS_DIR=os.environ.get("UPLOADS_DIR", PROJECT_ROOT / "uploads"),
         GCP_PROJECT=os.environ.get("GCP_PROJECT", ""),
         UPLOAD_WORKERS=int(os.environ.get("UPLOAD_WORKERS", "3")),
+        GCS_BUCKET=os.environ.get("GCS_BUCKET", ""),
+        TASKS_QUEUE=os.environ.get("TASKS_QUEUE", ""),
+        WORKER_URL=os.environ.get("WORKER_URL", ""),
+        TASKS_SA_EMAIL=os.environ.get("TASKS_SA_EMAIL", ""),
         SITE_PASSWORD=os.environ.get("SITE_PASSWORD", ""),
         SECRET_KEY=os.environ.get("SECRET_KEY", ""),
     )
@@ -44,7 +55,7 @@ def create_app(overrides: dict | None = None) -> Flask:
     app.config["UPLOADS_DIR"] = Path(app.config["UPLOADS_DIR"]).resolve()
 
     photos_dir = app.config["PHOTOS_DIR"]
-    if not photos_dir.is_dir():
+    if not app.config["GCS_BUCKET"] and not photos_dir.is_dir():
         raise SystemExit(
             f"Error: photos directory '{photos_dir}' does not exist "
             "(set PHOTOS_DIR to the folder of images to display)."
@@ -64,18 +75,18 @@ def create_app(overrides: dict | None = None) -> Flask:
     app.extensions["gallery_firestore"] = db
     app.extensions["gallery_items"] = db.collection("items")
 
-    uploads_dir = app.config["UPLOADS_DIR"]
-    (uploads_dir / "originals").mkdir(parents=True, exist_ok=True)
-    (uploads_dir / "processed").mkdir(parents=True, exist_ok=True)
+    from .processing import UploadProcessor, make_runner
+    from .storage import make_store
 
-    from .processing import UploadProcessor, mark_stale_jobs
+    if app.config["TASKS_QUEUE"] and not (app.config["WORKER_URL"] and app.config["TASKS_SA_EMAIL"]):
+        raise SystemExit("Error: TASKS_QUEUE needs WORKER_URL and TASKS_SA_EMAIL too.")
 
+    store = make_store(app.config)
     uploads_coll = db.collection("uploads")
-    mark_stale_jobs(db, uploads_coll)
+    app.extensions["gallery_store"] = store
     app.extensions["gallery_uploads"] = uploads_coll
-    app.extensions["gallery_processor"] = UploadProcessor(
-        db, uploads_coll, uploads_dir / "originals", uploads_dir / "processed",
-        workers=app.config["UPLOAD_WORKERS"],
+    app.extensions["gallery_processor"] = make_runner(
+        app.config, UploadProcessor(db, uploads_coll, store)
     )
     app.extensions["gallery_wants"] = db.collection("wants")
 

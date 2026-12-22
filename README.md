@@ -51,9 +51,13 @@ gallery/
 ```
 
 Data lives in Firestore (GCP project `stuff-handler-app`, collections
-`items` and `uploads`), authenticated via Application Default Credentials —
-`gcloud auth application-default login` locally, or the deployed VM's
-attached service account (see `DEPLOY.md`). No local database to start.
+`items`, `uploads` and `wants`), authenticated via Application Default
+Credentials — `gcloud auth application-default login` locally, or the
+Cloud Run service account when deployed (see `DEPLOY.md`). No local
+database to start. Photos live in local folders by default, or in the
+production Cloud Storage bucket if you set `GCS_BUCKET` (see below).
+
+⚠️ Local dev and production share the same Firestore database.
 
 **Run (development)** — debug mode with auto-reload:
 
@@ -76,7 +80,9 @@ Configuration is via environment variables / `.env` (no CLI flags):
 | `UPLOADS_DIR` | `uploads/` | staging area for the upload flow (originals + processed) |
 | `GCP_PROJECT` | ADC's default project | GCP project holding the Firestore database |
 | `PORT` | `8000` | dev server port (`wsgi.py` only; gunicorn uses `-b`) |
-| `UPLOAD_WORKERS` | `3` | concurrent processing threads (see note below) |
+| `UPLOAD_WORKERS` | `3` | concurrent processing threads, local dev only (see note below) |
+| `GCS_BUCKET` | unset (local folders) | keep photos in this Cloud Storage bucket instead — `stuff-handler-app-media` is production's |
+| `TASKS_QUEUE` / `WORKER_URL` / `TASKS_SA_EMAIL` | unset (threads) | send processing jobs to the Cloud Run worker via Cloud Tasks (production only) |
 | `SITE_PASSWORD` / `SECRET_KEY` | unset (no gate) | shared-password login — see below |
 | `COOKIE_SECURE` | `true` | set `false` to test the login flow over plain HTTP |
 
@@ -88,8 +94,10 @@ The "＋ Add items" link on the grid opens the upload page:
    EXIF rotation applied). Choose the steps: **Remove background**,
    **Clean up with AI** (optionally with a "helpful message" appended to
    the gpt-image prompt), both, or neither.
-2. Submit — processing runs in background threads inside the web process;
-   the queue shows a spinner per photo, then ✓ Ready to label (or ⚠ Failed
+2. Submit — the page uploads the photos in the background (one request
+   per photo) and resets right away, so you can pick the next batch
+   while they go up. Each photo is then processed in the background; the
+   queue shows a spinner per photo, then ✓ Ready to label (or ⚠ Failed
    with the error; hit Redo to retry). While a photo is processing it's
    untouchable (no select/redo/delete) — its one action is **Stop**, which
    cancels the run and reverts the photo to its pre-run state (a first
@@ -100,21 +108,21 @@ The "＋ Add items" link on the grid opens the upload page:
    (edit the helpful message, start from the original or from the current
    processed result).
 4. **Label →** opens the item form; Name is the only required field.
-   Saving moves the processed PNG into `PHOTOS_DIR` and creates the
+   Saving moves the processed PNG into the photo library and creates the
    Firestore item — from then on it's on the grid and searchable.
 
-Staged files live in `uploads/originals/` and `uploads/processed/`
-(gitignored). Originals are kept after labeling. Job state is in the
-`uploads` Firestore collection; jobs interrupted by a server restart are
-marked failed on the next boot so you can redo them.
+Staged files live under `uploads/originals/` and `uploads/processed/`
+(local folders, gitignored, or the same paths in the bucket). Originals
+are kept after labeling. Job state is in the `uploads` Firestore
+collection; a job still "processing" after 45 minutes (its runner died)
+is marked failed so you can redo it.
 
-Note: processing threads live inside the web process, so with
-`gunicorn -w 2` each upload is processed by whichever worker accepted it —
-fine for one user; keep it in mind before scaling workers. `UPLOAD_WORKERS`
-controls how many photos process *concurrently within one worker process*
-(default 3) — each holds its own rembg/onnxruntime session in memory at
-once, so on a memory-constrained deployment (see `DEPLOY.md`) drop this to
-`1` to serialize processing instead of risking an OOM kill.
+Where processing runs: in production, each job is a Cloud Tasks task
+handled by a separate worker service (see `DEPLOY.md`). In local dev it
+runs in background threads inside the web process; `UPLOAD_WORKERS`
+controls how many photos process at once (default 3), and each holds its
+own rembg/onnxruntime session in memory, so drop it to `1` on a
+memory-constrained machine.
 
 ### Access control
 
@@ -131,30 +139,24 @@ forces re-entry on that device. See `.env.example` for the exact variables.
 
 ## Deploying
 
-The app is a standard WSGI app, so any Python host works. Install
-`requirements-web.txt` only and run `gunicorn wsgi:app`. Two things must
-move with it:
-
-- **Firestore** — the deploy target's identity (a VM's service account, a
-  container's workload identity, etc.) needs the `Cloud Datastore User`
-  IAM role _and_ an OAuth scope that includes `datastore`/`cloud-platform`
-  — IAM role alone isn't sufficient on GCE, see `DEPLOY.md`.
-- **Photos** — the app serves images straight from `PHOTOS_DIR` on disk, so
-  the folder must be uploaded to (and persist on) the server. Hosts with
-  ephemeral filesystems need a persistent volume, or the photos baked into
-  the deploy.
+Production runs on Google Cloud Run (a web service and a processing
+worker, built from the `Dockerfile`), with photos in Cloud Storage and
+jobs dispatched by Cloud Tasks — see `DEPLOY.md` for the setup, how to
+deploy a change, and costs.
 
 ⚠️ By default there is no authentication — anyone who can reach the site
 can view and edit everything, and trigger OpenAI-billed uploads. Either
 keep it on localhost/a private network, or turn on `SITE_PASSWORD` (see
-above) before exposing it publicly. See `DEPLOY.md` for the actual Google
-Cloud setup this project runs on, including real-world memory/timing
-numbers for the low-cost VM tier.
+above) before exposing it publicly.
 
 ## Data
 
-- Photos live on disk in `done_input/` / `done_output/` — the gallery never
-  copies or modifies them, just reads and displays.
+- Production photos live in the `stuff-handler-app-media` bucket
+  (`photos/` is the closet library). Locally, `done_output/` is the
+  library and `done_input/` the raw pipeline input — the committed
+  `done_output/` is an older snapshot, not production's library. To add
+  photos processed locally with `process.py` to the live site, copy them
+  into the bucket (see `DEPLOY.md`).
 - Name/Category tags live in Firestore (GCP project `stuff-handler-app`),
   collection `items`, one document per filename (document ID = filename).
   Inspect with:
@@ -173,5 +175,5 @@ for doc in fs.collection('items').stream():
 | What | Address | Notes |
 |---|---|---|
 | Gallery website (local dev) | `localhost:8000` (default) | stop with Ctrl+C / `pkill -f gunicorn` |
-| Deployed site | `https://104-198-23-54.nip.io` | see `DEPLOY.md` |
+| Deployed site | `https://stuff-handler-web-621888320606.us-central1.run.app` | see `DEPLOY.md` |
 | Firestore | GCP project `stuff-handler-app` | no local service to run |

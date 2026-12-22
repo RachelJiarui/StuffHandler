@@ -1,15 +1,20 @@
 """Upload & staging flow: add photos, run them through the processing
 pipeline in the background, then label the results into the closet.
 
-Staged files live under UPLOADS_DIR (originals/ and processed/); a photo
-only moves into PHOTOS_DIR — and appears on the main grid, searchable —
-once it's been labeled with a name. Originals are kept after labeling.
+Staged files live in the store under uploads/originals/ and
+uploads/processed/ (see storage.py); a photo only moves into photos/ — and
+appears on the main grid, searchable — once it's been labeled with a name.
+Originals are kept after labeling.
+
+Each upload request carries one photo (upload.js sends them one at a
+time): Cloud Run caps a request body at 32MB, and per-photo requests let
+the page take the next batch while earlier ones are still uploading.
 """
 
 import re
-import shutil
 import uuid
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 
 from flask import (
@@ -20,14 +25,14 @@ from flask import (
     redirect,
     render_template,
     request,
-    send_file,
     url_for,
 )
 from google.cloud import firestore
+from google.cloud.firestore_v1.base_query import FieldFilter
 from PIL import Image, ImageOps
 
 from . import db
-from .processing import now_iso
+from .processing import expire_stale, now_iso
 from .routes import parse_item_fields
 
 try:
@@ -56,12 +61,16 @@ def processor():
     return current_app.extensions["gallery_processor"]
 
 
-def originals_dir() -> Path:
-    return current_app.config["UPLOADS_DIR"] / "originals"
+def store():
+    return current_app.extensions["gallery_store"]
 
 
-def processed_dir() -> Path:
-    return current_app.config["UPLOADS_DIR"] / "processed"
+def original_key(doc: dict) -> str:
+    return f"uploads/originals/{doc['original_file']}"
+
+
+def processed_key(upload_id: str) -> str:
+    return f"uploads/processed/{upload_id}.png"
 
 
 def _to_dict(snap) -> dict:
@@ -79,18 +88,25 @@ def doc_or_404(upload_id: str) -> dict:
     return _to_dict(snap)
 
 
-def save_original(file_storage) -> tuple[str, str]:
-    """Normalize an upload into a browser- and pipeline-friendly file:
-    EXIF orientation applied, HEIC converted. Returns (id, disk filename)."""
+def normalize_image(file_storage) -> tuple[bytes, str]:
+    """Turn an upload into a browser- and pipeline-friendly file: EXIF
+    orientation applied, HEIC converted. Returns (bytes, extension)."""
     img = Image.open(file_storage.stream)
     img = ImageOps.exif_transpose(img)
-    upload_id = uuid.uuid4().hex
+    buf = BytesIO()
     if "A" in img.getbands():
-        name = f"{upload_id}.png"
-        img.save(originals_dir() / name, "PNG")
-    else:
-        name = f"{upload_id}.jpg"
-        img.convert("RGB").save(originals_dir() / name, "JPEG", quality=92)
+        img.save(buf, "PNG")
+        return buf.getvalue(), "png"
+    img.convert("RGB").save(buf, "JPEG", quality=92)
+    return buf.getvalue(), "jpg"
+
+
+def save_original(file_storage) -> tuple[str, str]:
+    """Store a normalized upload. Returns (id, stored filename)."""
+    data, ext = normalize_image(file_storage)
+    upload_id = uuid.uuid4().hex
+    name = f"{upload_id}.{ext}"
+    store().write(f"uploads/originals/{name}", data)
     return upload_id, name
 
 
@@ -109,18 +125,19 @@ def run_summary(doc: dict) -> str:
 
 
 def staged_docs() -> list[dict]:
-    # Firestore's inequality-filter rule (first order_by must match the
-    # filtered field) doesn't fit "status != finalized, sorted by
-    # created_at" — this collection is small (a personal upload queue),
-    # so filter/sort in Python instead of fighting the query planner.
-    docs = [_to_dict(snap) for snap in coll().stream()]
+    # Only the non-finalized docs: finalized ones pile up forever, and this
+    # runs on every queue poll. Sorted in Python — an `in` filter plus
+    # order_by on another field would need a composite index.
+    query = coll().where(filter=FieldFilter("status", "in", ["processing", "done", "failed"]))
+    docs = [_to_dict(snap) for snap in query.stream()]
     # want_id-tagged docs are want-photo reprocessing jobs (see wants.py) —
     # they belong to a want's own page, not the closet Add Items queue.
-    docs = [d for d in docs if d.get("status") != "finalized" and not d.get("want_id")]
+    docs = [d for d in docs if not d.get("want_id")]
+    expire_stale(firestore_client(), coll(), docs)
     docs.sort(key=lambda d: d.get("created_at", ""), reverse=True)
     for d in docs:
         d["id"] = d["_id"]
-        d["has_processed"] = (processed_dir() / f"{d['_id']}.png").exists()
+        d["has_processed"] = bool(d.get("has_processed"))
         d["run_summary"] = run_summary(d)
     return docs
 
@@ -159,6 +176,8 @@ def queue():
 
 @bp.post("")
 def upload():
+    # Normally one photo per request (upload.js), but a no-JS form post
+    # still sends the whole batch at once.
     files = [f for f in request.files.getlist("photos") if f and f.filename]
     if not files:
         return jsonify({"error": "No photos selected."}), 400
@@ -191,7 +210,7 @@ def upload():
         created.append(upload_id)
 
     if request.headers.get("X-Requested-With") == "fetch":
-        return jsonify({"created": created, "errors": errors, **queue_payload()})
+        return jsonify({"created": created, "errors": errors})
     return redirect(url_for("uploads.queue"), code=303)
 
 
@@ -204,13 +223,14 @@ def status():
 def photo(upload_id: str):
     doc = doc_or_404(upload_id)
     if request.args.get("v") == "processed":
-        path = processed_dir() / f"{upload_id}.png"
+        key = processed_key(upload_id)
     else:
-        path = originals_dir() / doc["original_file"]
-    if not path.exists():
+        key = original_key(doc)
+    # Pages version these URLs with ?t=<updated_at>, which changes whenever
+    # the processed file does — so the redirect itself is cacheable then.
+    response = store().response(key, cache_seconds=3600 if request.args.get("t") else 0)
+    if response is None:
         abort(404)
-    response = send_file(path)
-    response.headers["Cache-Control"] = "no-cache"
     return response
 
 
@@ -234,7 +254,7 @@ def redo():
         doc = snap.to_dict()
         if doc.get("status") in ("finalized", "processing"):
             continue
-        if source == "processed" and not (processed_dir() / f"{upload_id}.png").exists():
+        if source == "processed" and not doc.get("has_processed"):
             errors.append({"id": upload_id, "error": "no processed version to redo from"})
             continue
         coll().document(upload_id).set(
@@ -324,8 +344,8 @@ def delete():
         if doc.get("status") in ("finalized", "processing"):
             continue
         coll().document(upload_id).delete()
-        (originals_dir() / doc["original_file"]).unlink(missing_ok=True)
-        (processed_dir() / f"{upload_id}.png").unlink(missing_ok=True)
+        store().delete(original_key(doc))
+        store().delete(processed_key(upload_id))
     return jsonify(queue_payload())
 
 
@@ -334,15 +354,12 @@ def label(upload_id: str):
     doc = doc_or_404(upload_id)
     if doc["status"] != "done":
         return redirect(url_for("uploads.queue"), code=303)
-    items = current_app.extensions["gallery_items"]
+    raw_items = db.load_items(current_app.extensions["gallery_items"])
     return render_template(
         "label.html",
         upload=doc,
         upload_id=upload_id,
-        category_vocab=db.category_vocab(items),
-        brand_vocab=db.distinct_values(items, "brand"),
-        colors_pattern_vocab=db.colors_pattern_vocab(items),
-        size_vocab=db.distinct_values(items, "size"),
+        **db.form_vocab(list(raw_items.values())),
         occasions=db.OCCASIONS,
         conditions=db.CONDITIONS,
     )
@@ -351,29 +368,28 @@ def label(upload_id: str):
 @bp.post("/label/<upload_id>")
 def label_save(upload_id: str):
     doc = doc_or_404(upload_id)
-    processed = processed_dir() / f"{upload_id}.png"
-    if doc["status"] != "done" or not processed.exists():
+    processed = processed_key(upload_id)
+    if doc["status"] != "done" or not store().exists(processed):
         abort(409)
 
     fields = parse_item_fields(request.form)
     if not fields["name"]:
         abort(400, "A name is required.")
 
-    photos = current_app.config["PHOTOS_DIR"]
     stem = safe_stem(doc["original_filename"])
-    final = photos / f"{stem}.png"
+    final_name = f"{stem}.png"
     n = 2
-    while final.exists():
-        final = photos / f"{stem}-{n}.png"
+    while store().exists(f"photos/{final_name}"):
+        final_name = f"{stem}-{n}.png"
         n += 1
-    shutil.move(processed, final)
+    store().move(processed, f"photos/{final_name}")
 
     db.upsert_item(
-        current_app.extensions["gallery_items"], final.name, fields,
+        current_app.extensions["gallery_items"], final_name, fields,
         created_at=datetime.now(timezone.utc).isoformat(),
     )
     coll().document(upload_id).set(
-        {"status": "finalized", "final_name": final.name, "updated_at": now_iso()},
+        {"status": "finalized", "final_name": final_name, "updated_at": now_iso()},
         merge=True,
     )
     return redirect(url_for("uploads.queue"), code=303)

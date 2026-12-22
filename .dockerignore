@@ -1,0 +1,20 @@
+# Same as .gcloudignore, for local `docker build`. Only the files
+# the Dockerfile copies are needed; above all, never upload .env.
+.git/
+.gitignore
+.gcloudignore
+.env
+.env.*
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+.claude/
+done_output/
+done_input/
+input/
+output/
+uploads/
+infra/
+*.log
+*.md

@@ -1,8 +1,9 @@
 (function () {
   "use strict";
 
-  // Add-items page: file picking with previews and async submit. The
-  // processing queue lives on its own page now — see queue.js.
+  // Add-items page: file picking with previews, and a background upload
+  // queue so batches can be added back to back. The processing queue
+  // lives on its own page — see queue.js.
 
   document.addEventListener("DOMContentLoaded", function () {
     var form = document.getElementById("upload-form");
@@ -115,45 +116,120 @@
       if (e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
     });
 
-    form.addEventListener("submit", function (e) {
-      e.preventDefault();
-      if (!fileStore.length) return;
-      btn.disabled = true;
-      btn.textContent = "Uploading…";
-      errsEl.hidden = true;
-      successEl.hidden = true;
+    // ---- background upload queue ---------------------------------------
+    //
+    // Submitting hands the picked photos to this queue and resets the form
+    // straight away, so the next batch can be picked while earlier ones
+    // are still uploading. Photos go up one request each (Cloud Run caps a
+    // request at 32MB), two at a time.
 
-      // FormData(form) carries the option fields; the photos come from
-      // fileStore (the input itself is always empty on the JS path).
-      var body = new FormData(form);
-      fileStore.forEach(function (f) { body.append("photos", f, f.name); });
+    var CONCURRENCY = 2;
+    var jobs = [];      // { file, fields } waiting to send
+    var active = 0;
+    var sent = 0;       // photos accepted by the server this session
+    var failed = [];    // { file, fields, error } — kept for Retry
 
-      fetch("/upload", {
+    function renderStatus() {
+      var waiting = jobs.length + active;
+      if (waiting) {
+        successEl.innerHTML = '<span class="spinner"></span> Uploading ' + waiting +
+          " photo" + (waiting === 1 ? "" : "s") + "…" +
+          (sent ? " (" + sent + " added so far)" : "");
+        successEl.hidden = false;
+      } else if (sent) {
+        successEl.innerHTML = sent + " photo" + (sent === 1 ? "" : "s") +
+          " added — processing. <a href=\"/upload/queue\">View queue →</a>";
+        successEl.hidden = false;
+      } else {
+        successEl.hidden = true;
+      }
+
+      if (failed.length) {
+        errsEl.textContent = failed
+          .map(function (f) { return f.file.name + ": " + f.error; })
+          .join(" · ") + " ";
+        var retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "btn-small";
+        retry.textContent = "Retry " + (failed.length === 1 ? "it" : "all " + failed.length);
+        retry.addEventListener("click", function () {
+          var again = failed;
+          failed = [];
+          again.forEach(function (f) { jobs.push({ file: f.file, fields: f.fields }); });
+          pump();
+        });
+        errsEl.appendChild(retry);
+        errsEl.hidden = false;
+      } else {
+        errsEl.hidden = true;
+      }
+    }
+
+    function send(job) {
+      var body = new FormData();
+      job.fields.forEach(function (kv) { body.append(kv[0], kv[1]); });
+      body.append("photos", job.file, job.file.name);
+      return fetch("/upload", {
         method: "POST",
         body: body,
         headers: { "X-Requested-With": "fetch" },
       })
-        .then(function (r) { return r.json(); })
+        .then(function (r) {
+          if (r.status === 413) throw new Error("photo is too large to upload");
+          return r.json();
+        })
         .then(function (data) {
-          if (data.errors && data.errors.length) {
-            errsEl.textContent = data.errors
-              .map(function (err) { return err.filename + ": " + err.error; })
-              .join(" · ");
-            errsEl.hidden = false;
-          }
-          if (data.created && data.created.length) {
-            successEl.innerHTML = data.created.length + " photo" +
-              (data.created.length === 1 ? "" : "s") +
-              " added — processing. <a href=\"/upload/queue\">View queue →</a>";
-            successEl.hidden = false;
-          }
-          fileStore = [];
+          sent += (data.created || []).length;
+          (data.errors || []).forEach(function (err) {
+            failed.push({ file: job.file, fields: job.fields, error: err.error });
+          });
         })
-        .catch(function () {
-          errsEl.textContent = "Upload failed — check the server and try again.";
-          errsEl.hidden = false;
-        })
-        .finally(syncFiles);
+        .catch(function (err) {
+          failed.push({
+            file: job.file,
+            fields: job.fields,
+            error: (err && err.message && err.message.indexOf("too large") >= 0)
+              ? err.message : "upload failed — check your connection",
+          });
+        });
+    }
+
+    function pump() {
+      while (active < CONCURRENCY && jobs.length) {
+        active++;
+        send(jobs.shift()).then(function () {
+          active--;
+          pump();
+          renderStatus();
+        });
+      }
+      renderStatus();
+    }
+
+    window.addEventListener("beforeunload", function (e) {
+      if (jobs.length || active) {
+        e.preventDefault();
+        e.returnValue = ""; // "Leave site? Uploads in progress"
+      }
+    });
+
+    form.addEventListener("submit", function (e) {
+      e.preventDefault();
+      if (!fileStore.length) return;
+
+      // Snapshot the options as they are now: the form is reset (and may
+      // be changed for the next batch) before these finish uploading.
+      var fields = [];
+      new FormData(form).forEach(function (value, key) {
+        if (key !== "photos") fields.push([key, value]);
+      });
+      fileStore.forEach(function (f) { jobs.push({ file: f, fields: fields }); });
+
+      fileStore = [];
+      var message = form.querySelector('textarea[name="message"]');
+      if (message) message.value = ""; // per-batch guidance
+      syncFiles();
+      pump();
     });
   });
 })();

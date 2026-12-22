@@ -6,7 +6,7 @@
   // its content and block Enter from inserting a literal newline.
   function initNameField() {
     var el = document.querySelector(".name-input");
-    if (!el) return;
+    if (!el) return null;
 
     function resize() {
       el.style.height = "auto";
@@ -24,6 +24,13 @@
     if (document.fonts && document.fonts.ready) {
       document.fonts.ready.then(resize);
     }
+
+    return {
+      reset: function () {
+        el.value = "";
+        resize();
+      },
+    };
   }
 
   // Strict label pickers. Each .tag-input is a combobox over the known
@@ -35,6 +42,7 @@
   // Fields marked data-single (Category, Brand, Size) hold at most one
   // value; picking another replaces it.
   function initTagInputs() {
+    var resets = [];
     document.querySelectorAll(".tag-input").forEach(function (wrap) {
       var single = wrap.hasAttribute("data-single");
       var tagsEl = wrap.querySelector(".tags");
@@ -221,7 +229,20 @@
       });
 
       render();
+
+      resets.push(function () {
+        values = [];
+        entry.value = "";
+        closeMenu();
+        render();
+      });
     });
+
+    return {
+      resetAll: function () {
+        resets.forEach(function (reset) { reset(); });
+      },
+    };
   }
 
   // Wires the notes contenteditable (mentions, linking, serialization).
@@ -433,7 +454,14 @@
       raw.value = serialize(editor).replace(/ /g, " ");
     }
 
-    return { syncToRaw: syncToRaw };
+    return {
+      syncToRaw: syncToRaw,
+      reset: function () {
+        editor.innerHTML = "";
+        raw.value = "";
+        closeMenu();
+      },
+    };
   }
 
   // Debounced autosave: POSTs the whole form on every change so nothing is
@@ -494,8 +522,8 @@
   }
 
   document.addEventListener("DOMContentLoaded", function () {
-    initNameField();
-    initTagInputs();
+    var nameField = initNameField();
+    var tagInputs = initTagInputs();
 
     var notes = null;
     var autosave = initAutosave(function () {
@@ -514,5 +542,17 @@
         });
       }
     }
+
+    // Reset hook for pages (Add Wants) that submit repeatedly without
+    // navigating away — clears the JS-managed state (name box sizing, tag
+    // chips, notes HTML) that a plain form.reset() can't touch since none
+    // of it is a native form control.
+    window.EditForm = {
+      reset: function () {
+        if (nameField) nameField.reset();
+        if (tagInputs) tagInputs.resetAll();
+        if (notes) notes.reset();
+      },
+    };
   });
 })();
